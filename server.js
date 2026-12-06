@@ -3,27 +3,262 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const config = require('./src/config');
-const Router = require('./src/router');
-const { securityHeaders, cors, jsonBody } = require('./src/middleware');
-const { error, fail, send } = require('./src/responses');
+const crypto = require('node:crypto');
 
-const router = new Router();
-router.use(securityHeaders);
-router.use(cors);
-router.use(jsonBody);
+/* ============================================================
+   Optional full-panel modules. When they are present the server
+   serves the whole console; when only server.js/package.json are
+   deployed it still runs as a standalone /connect auth service.
+   ============================================================ */
+let config;
+let router = null;
+let error;
+let fail;
 
-require('./src/routes/auth')(router);
-require('./src/routes/dashboard')(router);
-require('./src/routes/keys')(router);
-require('./src/routes/profile')(router);
-require('./src/routes/settings')(router);
+try {
+  config = require('./src/config');
+  const Router = require('./src/router');
+  const { securityHeaders, cors, jsonBody } = require('./src/middleware');
+  const responses = require('./src/responses');
+  error = responses.error;
+  fail = responses.fail;
 
-// Liveness/readiness probe (unauthenticated, minimal data).
-router.get('/api/health', () => ({
-  data: { status: 'ok', uptime: process.uptime(), timestamp: Date.now(), version: '1.0.0' },
-}));
+  router = new Router();
+  router.use(securityHeaders);
+  router.use(cors);
+  router.use(jsonBody);
 
+  require('./src/routes/auth')(router);
+  require('./src/routes/dashboard')(router);
+  require('./src/routes/keys')(router);
+  require('./src/routes/profile')(router);
+  require('./src/routes/settings')(router);
+
+  router.get('/api/health', () => ({
+    data: { status: 'ok', uptime: process.uptime(), timestamp: Date.now(), version: '1.0.0' },
+  }));
+} catch (err) {
+  console.warn('[connect] panel modules unavailable — running in connect-only mode.');
+  config = {
+    host: process.env.HOST || '0.0.0.0',
+    port: Number.parseInt(process.env.PORT, 10) || 3100,
+    publicDir: path.join(__dirname, 'public'),
+    env: process.env.NODE_ENV || 'development',
+  };
+  fail = (status, code, message) => Object.assign(new Error(message), { status, code });
+  error = (res, err) => connectJson(res, {
+    ok: false, status: false, reason: 'internal',
+    message: err && err.message ? err.message : 'Internal error',
+  }, 500);
+}
+
+/* ============================================================
+   /connect — license authentication for the APK
+   ============================================================ */
+const CONNECT_STORE = path.join(__dirname, 'data', 'connect.json');
+const MAX_BODY = 256 * 1024;
+
+const DEFAULT_CONNECT_STORE = {
+  keys: [{
+    key: '2160H-SUDHIR801112-3GIV7G',
+    active: true,
+    expiresAt: 1804289406,
+    deviceLimit: 1,
+    plan: 'VIP',
+    modname: 'VIP TIGER',
+    mod_status: 'Active',
+    credit: 'GAMER',
+  }],
+  devices: {},
+};
+
+function loadConnectStore() {
+  try {
+    if (!fs.existsSync(CONNECT_STORE)) return structuredClone(DEFAULT_CONNECT_STORE);
+    const parsed = JSON.parse(fs.readFileSync(CONNECT_STORE, 'utf8'));
+    return {
+      keys: Array.isArray(parsed.keys) ? parsed.keys : DEFAULT_CONNECT_STORE.keys,
+      devices: parsed.devices && typeof parsed.devices === 'object' ? parsed.devices : {},
+    };
+  } catch (err) {
+    console.warn('[connect] could not read store, using defaults:', err.message);
+    return structuredClone(DEFAULT_CONNECT_STORE);
+  }
+}
+
+let connectStore = loadConnectStore();
+
+function saveConnectStore() {
+  try {
+    fs.mkdirSync(path.dirname(CONNECT_STORE), { recursive: true });
+    fs.writeFileSync(CONNECT_STORE, `${JSON.stringify(connectStore, null, 2)}\n`);
+  } catch (err) {
+    console.warn('[connect] could not persist device bindings:', err.message);
+  }
+}
+
+function sha256hex(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex');
+}
+
+function connectJson(res, body, status = 200) {
+  if (res.writableEnded || res.headersSent) return res;
+  const payload = JSON.stringify(body);
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Length', Buffer.byteLength(payload));
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(payload);
+  return res;
+}
+
+function connectFail(res, reason, message) {
+  return connectJson(res, { ok: false, status: false, reason, message });
+}
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => { size += chunk.length; chunks.push(chunk); });
+    req.on('end', () => {
+      if (size === 0) return resolve({});
+      if (size > MAX_BODY) return reject(new Error('payload too large'));
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        resolve(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+      } catch { resolve({}); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function formatExpiry(epochSeconds) {
+  return new Date(epochSeconds * 1000).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '');
+}
+
+/**
+ * Resolve a key from the panel database first (so keys generated by the
+ * console also work), then from the standalone connect store.
+ */
+function findConnectKey(raw) {
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  try {
+    const { db } = require('./src/db');
+    const row = db.prepare('SELECT * FROM keys WHERE key_hash = ?').get(sha256hex(raw));
+    if (row) {
+      let status = row.status || 'active';
+      if (status === 'revoked' || row.revoked_at) status = 'revoked';
+      else if (row.expires_at && row.expires_at <= Date.now()) status = 'expired';
+      return {
+        key: raw,
+        status,
+        expiresAt: row.expires_at ? Math.floor(row.expires_at / 1000) : null,
+        deviceLimit: 1,
+        plan: 'VIP',
+        modname: 'VIP TIGER',
+        mod_status: 'Active',
+        credit: 'GAMER',
+      };
+    }
+  } catch { /* panel DB not available in standalone mode */ }
+
+  const entry = connectStore.keys.find((k) => k.key === raw && k.active !== false);
+  if (!entry) return null;
+  return {
+    key: raw,
+    status: entry.expiresAt && entry.expiresAt <= nowSec ? 'expired' : 'active',
+    expiresAt: entry.expiresAt || null,
+    deviceLimit: Number.isInteger(entry.deviceLimit) ? entry.deviceLimit : 1,
+    plan: entry.plan || 'VIP',
+    modname: entry.modname || 'VIP TIGER',
+    mod_status: entry.mod_status || 'Active',
+    credit: entry.credit || 'GAMER',
+  };
+}
+
+async function handleConnect(req, res) {
+  // Re-read the small JSON store on every request so keys/devices can be
+  // edited on disk without restarting the service.
+  connectStore = loadConnectStore();
+
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    return connectJson(res, { ok: true, status: true, message: 'Connect Service Active' });
+  }
+  if (req.method !== 'POST') {
+    return connectFail(res, 'method', 'Method not allowed');
+  }
+
+  let body;
+  try {
+    body = await readJson(req);
+  } catch {
+    return connectFail(res, 'invalid', 'Invalid request body');
+  }
+
+  const deviceId = typeof body.device_id === 'string' ? body.device_id.trim() : '';
+  if (!deviceId) return connectFail(res, 'device', 'Device ID is missing');
+
+  const rawKey = typeof body.key === 'string' ? body.key.trim() : '';
+  const entry = rawKey ? findConnectKey(rawKey) : null;
+  if (!entry || entry.status === 'revoked') {
+    return connectFail(res, 'invalid', 'Invalid or expired license key');
+  }
+  if (entry.status === 'expired') {
+    return connectFail(res, 'expired', 'License expired');
+  }
+
+  // Device binding: a key may be used on a fixed number of devices.
+  const bucketKey = sha256hex(entry.key);
+  const devices = Array.isArray(connectStore.devices[bucketKey]) ? connectStore.devices[bucketKey] : [];
+  const limit = Math.max(1, entry.deviceLimit || 1);
+
+  if (!devices.includes(deviceId) && devices.length >= limit) {
+    return connectFail(res, 'device_limit', `Device limit reached (${limit} device${limit === 1 ? '' : 's'} only).`);
+  }
+  if (!devices.includes(deviceId)) {
+    devices.push(deviceId);
+    connectStore.devices[bucketKey] = devices;
+    saveConnectStore();
+  }
+
+  const expiry = entry.expiresAt || Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
+  const token = () => crypto.randomBytes(16).toString('hex');
+  const payload = {
+    ok: true,
+    status: true,
+    success: true,
+    valid: true,
+    reason: 'ok',
+    message: 'ok',
+    real: `PUBG-${entry.key}-${crypto.randomBytes(3).toString('hex')}`,
+    token: token(),
+    access_token: token(),
+    session: token(),
+    auth: token(),
+    key: entry.key,
+    license: entry.key,
+    device_id: deviceId,
+    modname: entry.modname,
+    mod_status: entry.mod_status,
+    credit: entry.credit,
+    expiry,
+    expires: expiry,
+    exp: expiry,
+    expired_date: formatExpiry(expiry),
+    device: limit,
+    rng: Math.floor(Date.now() / 1000),
+    plan: entry.plan,
+    vip: entry.plan === 'VIP',
+  };
+
+  return connectJson(res, { ...payload, data: { ...payload } });
+}
+
+/* ============================================================
+   Static files (console SPA)
+   ============================================================ */
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -56,6 +291,9 @@ function serveStatic(req, res, pathname) {
   return fs.createReadStream(filePath).pipe(res);
 }
 
+/* ============================================================
+   Server
+   ============================================================ */
 const server = http.createServer((req, res) => {
   let url;
   try {
@@ -64,12 +302,18 @@ const server = http.createServer((req, res) => {
     return error(res, fail(400, 'BAD_REQUEST', 'Invalid request URL.'));
   }
 
+  if (url.pathname === '/connect' || url.pathname === '/connect/') {
+    return handleConnect(req, res);
+  }
+
   if (url.pathname.startsWith('/api/')) {
+    if (!router) return connectJson(res, { ok: false, status: false, reason: 'not_found', message: 'Panel API unavailable' }, 404);
     // JSON body parsing/headers happen inside the router middleware chain.
     return router.handle(req, res);
   }
+
   if (req.method !== 'GET' && req.method !== 'HEAD') {
-    return error(res, fail(405, 'NOT_FOUND', 'Method not allowed.'));
+    return connectFail(res, 'method', 'Method not allowed');
   }
   return serveStatic(req, res, url.pathname);
 });
@@ -77,8 +321,8 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 30_000;
 server.headersTimeout = 35_000;
 server.listen(config.port, config.host, () => {
-  console.log(`Web panel listening on http://${config.host}:${config.port}`);
-  console.log(`Environment: ${config.env} | DB: ${config.dbPath}`);
+  console.log(`Nexus Panel listening on http://${config.host}:${config.port}`);
+  console.log(`Environment: ${config.env} | /connect ready | DB: ${config.dbPath || 'n/a'}`);
 });
 
 function shutdown() {
