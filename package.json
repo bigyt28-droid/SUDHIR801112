@@ -1,0 +1,15 @@
+{
+  "name": "webpanel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-contained account panel: auth, dashboard, key management/generation, settings and profile.",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "reset": "node scripts/reset-db.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
